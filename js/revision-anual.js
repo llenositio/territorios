@@ -1,16 +1,18 @@
 import { supabase } from './supabase.js';
 import { state, canManageAnnualReviews } from './state.js';
-import { showToast, getDistanceMeters, escapeHtml, fetchAllRows } from './ui-helpers.js';
+import { showToast, getDistanceMeters, escapeHtml, fetchAllRows, formatRelativeDate } from './ui-helpers.js';
 
 const CLUSTER_MAX_DIAMETER_M = 400; // Diámetro máximo de 400 m (radio <= 200 m)
 const DAYS_10_MONTHS = 300;
 const DAYS_12_MONTHS = 365;
 const DAYS_14_MONTHS = 425;
+const DNC_BATCH_SIZE = 10;
 
-let activeSubFilter = 'alerts'; // 'alerts' | 'clusters' | 'all_restricted'
+let activeSubFilter = 'alerts'; // 'alerts' | 'clusters' | 'all_restricted' | 'dnc_batches'
 let statusTypeFilter = 'ALL'; // 'ALL' | 'do_not_visit' | 'does_not_exist'
 let searchFilter = '';
-let selectedClusterId = null;
+let dncBatchesList = [];
+let conductorUsersList = [];
 
 function getElapsedDays(isoDate) {
   if (!isoDate) return 999;
@@ -24,14 +26,65 @@ function getAlertLevel(days) {
   return 'normal';
 }
 
+function getDncBatchStateInfo(batch) {
+  const count = batch.item_count || 0;
+  const isFull = count >= DNC_BATCH_SIZE;
+  const nowMs = Date.now();
+  const startMs = batch.review_window_start ? new Date(batch.review_window_start).getTime() : null;
+  const endMs = batch.review_window_end ? new Date(batch.review_window_end).getTime() : null;
+
+  if (batch.status === 'completed') {
+    return {
+      code: 'completed',
+      label: 'Revisión completada',
+      badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+      cardClass: 'border-slate-200 bg-white',
+      isWindowAlert: false
+    };
+  }
+
+  if (!isFull) {
+    return {
+      code: 'collecting',
+      label: 'Recolectando (< 10 números)',
+      badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+      cardClass: 'border-slate-200 bg-white',
+      isWindowAlert: false
+    };
+  }
+
+  if (startMs && nowMs >= startMs) {
+    const overdue = endMs && nowMs > endMs;
+    return {
+      code: overdue ? 'overdue_14m' : 'window_10_14m',
+      label: overdue ? 'Ventana vencida (+14 meses)' : 'En ventana de 10 a 14 meses',
+      badgeClass: overdue
+        ? 'bg-rose-100 text-rose-800 border-rose-200'
+        : 'bg-amber-100 text-amber-900 border-amber-200',
+      cardClass: overdue ? 'border-rose-300 bg-rose-50/40' : 'border-amber-300 bg-amber-50/40',
+      isWindowAlert: true
+    };
+  }
+
+  return {
+    code: 'waiting_10m',
+    label: 'En espera de cumplir 10 meses',
+    badgeClass: 'bg-blue-50 text-blue-900 border-blue-200',
+    cardClass: 'border-slate-200 bg-white',
+    isWindowAlert: false
+  };
+}
+
 export async function loadAnnualReviewData() {
   if (!state.congregation?.id || !canManageAnnualReviews()) {
     state.reviewItems = [];
-    state.reviewAlertsCount = { yellow: 0, red: 0 };
+    state.reviewAlertsCount = { yellow: 0, red: 0, dnc: 0 };
+    dncBatchesList = [];
+    conductorUsersList = [];
     return;
   }
 
-  const [restrictedApts, dnvHousesRes] = await Promise.all([
+  const [restrictedApts, dnvHousesRes, dncRes, conductoresRes, hermanosRes] = await Promise.all([
     fetchAllRows(() =>
       supabase
         .from('terr_apartments')
@@ -43,7 +96,23 @@ export async function loadAnnualReviewData() {
     supabase
       .from('terr_do_not_visit_houses')
       .select('*')
+      .eq('congregation_id', state.congregation.id),
+    supabase
+      .from('terr_dnc_review_batches')
+      .select('*')
       .eq('congregation_id', state.congregation.id)
+      .order('batch_number', { ascending: false }),
+    supabase
+      .from('perfiles')
+      .select('id, full_name, email, role, status')
+      .eq('congregacion_id', state.congregation.id)
+      .eq('status', 'approved')
+      .eq('role', 'conductor')
+      .order('full_name', { ascending: true }),
+    supabase
+      .from('hermanos')
+      .select('nombre, celular')
+      .eq('congregacion_id', state.congregation.id)
   ]);
 
   const bldgMap = new Map((state.buildings || []).map((b) => [b.id, b]));
@@ -103,9 +172,30 @@ export async function loadAnnualReviewData() {
   items.sort((a, b) => b.elapsedDays - a.elapsedDays);
   state.reviewItems = items;
 
+  dncBatchesList = dncRes.data || [];
+  const dncWindowAlertsCount = dncBatchesList.filter(
+    (b) => getDncBatchStateInfo(b).isWindowAlert
+  ).length;
+
+  const hermanosPhoneMap = new Map(
+    (hermanosRes.data || []).map((h) => [(h.nombre || '').trim().toLowerCase(), h.celular || ''])
+  );
+
+  conductorUsersList = (conductoresRes.data || []).map((u) => {
+    const cleanName = (u.full_name || u.email || 'Conductor').trim();
+    const rawPhone = hermanosPhoneMap.get(cleanName.toLowerCase()) || '';
+    const hasPhone = rawPhone && !rawPhone.toLowerCase().includes('sin tel');
+    return {
+      id: u.id,
+      displayName: hasPhone ? `${cleanName} (${rawPhone})` : cleanName,
+      plainName: cleanName
+    };
+  });
+
   state.reviewAlertsCount = {
     yellow: items.filter((i) => i.alertLevel === 'yellow').length,
-    red: items.filter((i) => i.alertLevel === 'red').length
+    red: items.filter((i) => i.alertLevel === 'red').length,
+    dnc: dncWindowAlertsCount
   };
 }
 
@@ -126,7 +216,6 @@ function buildDiameter400Clusters(items) {
 
     for (const cand of withCoords) {
       if (visited.has(cand.uid)) continue;
-      // Verificar diámetro estricto: distancia a TODOS los miembros del grupo <= 400 m
       const fitsDiameter = group.every(
         (member) => getDistanceMeters(member.lat, member.lng, cand.lat, cand.lng) <= CLUSTER_MAX_DIAMETER_M
       );
@@ -264,6 +353,7 @@ export function renderRevisionAnualView(container, onDataChanged) {
   const allItems = state.reviewItems || [];
   const yellowCount = state.reviewAlertsCount?.yellow || 0;
   const redCount = state.reviewAlertsCount?.red || 0;
+  const dncAlertCount = state.reviewAlertsCount?.dnc || 0;
   const alertItems = allItems.filter((i) => i.alertLevel !== 'normal');
   const clusters = buildDiameter400Clusters(alertItems);
 
@@ -298,7 +388,7 @@ export function renderRevisionAnualView(container, onDataChanged) {
       </div>
 
       <!-- Sub-navegación del módulo -->
-      <div class="bg-white p-2 rounded-2xl border border-slate-200 grid grid-cols-3 gap-1.5">
+      <div class="bg-white p-2 rounded-2xl border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-1.5">
         <button data-rev-tab="alerts"
           class="rev-tab-btn py-2 px-2 rounded-xl text-xs font-extrabold transition ${
             activeSubFilter === 'alerts'
@@ -323,12 +413,24 @@ export function renderRevisionAnualView(container, onDataChanged) {
           }">
           🚫 Todos (${allItems.length})
         </button>
+        <button data-rev-tab="dnc_batches"
+          class="rev-tab-btn py-2 px-2 rounded-xl text-xs font-extrabold transition ${
+            activeSubFilter === 'dnc_batches'
+              ? 'bg-blue-900 text-white'
+              : dncAlertCount > 0
+                ? 'bg-rose-50 text-rose-800 hover:bg-rose-100'
+                : 'text-slate-600 hover:bg-slate-100'
+          }">
+          📞 Lotes DNC (${dncBatchesList.length})${dncAlertCount > 0 ? ` · ${dncAlertCount}` : ''}
+        </button>
       </div>
 
       ${
         activeSubFilter === 'clusters'
           ? renderClustersSectionHtml(clusters)
-          : renderItemsListSectionHtml(visibleList)
+          : activeSubFilter === 'dnc_batches'
+            ? renderDncBatchesAssignmentHtml()
+            : renderItemsListSectionHtml(visibleList)
       }
     </div>
   `;
@@ -408,6 +510,141 @@ export function renderRevisionAnualView(container, onDataChanged) {
       renderRevisionAnualView(container, onDataChanged);
     };
   });
+
+  document.querySelectorAll('.btn-save-dnc-assign').forEach((btn) => {
+    btn.onclick = async () => {
+      const batchId = btn.getAttribute('data-dnc-batch-id');
+      const batch = dncBatchesList.find((b) => b.id === batchId);
+      if (!batch) return;
+
+      const selectEl = document.getElementById(`dnc-assign-select-${batchId}`);
+      const selectedConductorId = selectEl ? selectEl.value : '';
+      const conductor = conductorUsersList.find((c) => c.id === selectedConductorId) || null;
+
+      btn.disabled = true;
+      const nowIso = new Date().toISOString();
+
+      let nextStatus = batch.status;
+      if (conductor) {
+        if (batch.status !== 'completed') {
+          nextStatus = 'assigned_review';
+        }
+      } else if (batch.status === 'assigned_review') {
+        nextStatus = (batch.item_count || 0) >= DNC_BATCH_SIZE ? 'waiting' : 'collecting';
+      }
+
+      const { error } = await supabase
+        .from('terr_dnc_review_batches')
+        .update({
+          assigned_to: conductor ? conductor.id : null,
+          assigned_to_name: conductor ? conductor.plainName : null,
+          status: nextStatus,
+          updated_at: nowIso
+        })
+        .eq('id', batchId);
+
+      if (error) {
+        showToast('Error al asignar lote DNC: ' + error.message, 'error');
+        btn.disabled = false;
+        return;
+      }
+
+      showToast(
+        conductor
+          ? `Lote DNC #${batch.batch_number} asignado a ${conductor.plainName}`
+          : `Asignación quitada del Lote DNC #${batch.batch_number}`,
+        'success'
+      );
+
+      await loadAnnualReviewData();
+      if (onDataChanged) await onDataChanged();
+      renderRevisionAnualView(container, onDataChanged);
+    };
+  });
+}
+
+function renderDncBatchesAssignmentHtml() {
+  if (!dncBatchesList || dncBatchesList.length === 0) {
+    return `
+      <div class="bg-white p-8 rounded-2xl border border-slate-200 text-center text-sm text-slate-500">
+        No hay lotes de números "No llamar" registrados aún.
+      </div>`;
+  }
+
+  return `
+    <div class="space-y-3">
+      <div class="bg-blue-50 border border-blue-200 p-3 rounded-xl text-xs text-blue-950 space-y-1">
+        <div>
+          📞 Podés asignar cualquier lote de "No llamar" a un <b>conductor</b>, <b>aunque todavía no tenga los 10 números</b>.
+        </div>
+        <div class="text-[11px] text-blue-800">
+          El conteo automático de <b>10 a 14 meses</b> comienza recién cuando el lote completa los 10 números. El conductor asignado lo verá en su pestaña <b>Teléfonos</b>.
+        </div>
+      </div>
+
+      ${dncBatchesList
+        .map((b) => {
+          const info = getDncBatchStateInfo(b);
+          const count = b.item_count || 0;
+
+          return `
+            <div class="p-4 rounded-2xl shadow-sm border ${info.cardClass} space-y-3">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-sm font-black text-slate-900">
+                      Lote DNC #${b.batch_number}
+                    </span>
+                    <span class="text-[11px] font-extrabold px-2 py-0.5 rounded-full border ${info.badgeClass}">
+                      ${escapeHtml(info.label)}
+                    </span>
+                  </div>
+                  <div class="text-xs text-slate-600 mt-1">
+                    <b>${count}/${DNC_BATCH_SIZE}</b> números${
+                      b.completed_at ? ` · Completado ${formatRelativeDate(b.completed_at)}` : ''
+                    }
+                  </div>
+                  ${
+                    b.assigned_to_name
+                      ? `<div class="text-xs font-extrabold text-blue-900 mt-1">
+                          👤 Asignado a: ${escapeHtml(b.assigned_to_name)}
+                        </div>`
+                      : `<div class="text-[11px] text-slate-500 mt-1">Sin conductor asignado</div>`
+                  }
+                </div>
+              </div>
+
+              <div class="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200/70">
+                <select id="dnc-assign-select-${b.id}"
+                  class="flex-1 px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-white">
+                  <option value="">-- Sin asignar --</option>
+                  ${conductorUsersList
+                    .map(
+                      (c) =>
+                        `<option value="${c.id}" ${b.assigned_to === c.id ? 'selected' : ''}>${escapeHtml(
+                          c.displayName
+                        )}</option>`
+                    )
+                    .join('')}
+                </select>
+                <button type="button" data-dnc-batch-id="${b.id}"
+                  class="btn-save-dnc-assign bg-blue-900 hover:bg-blue-800 text-white font-extrabold px-4 py-2 rounded-xl text-xs shrink-0 transition">
+                  Guardar asignación
+                </button>
+              </div>
+              ${
+                conductorUsersList.length === 0
+                  ? `<p class="text-[11px] text-amber-800">
+                      No hay usuarios aprobados con rol <b>Conductor</b> en esta congregación.
+                    </p>`
+                  : ''
+              }
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
 }
 
 function renderClustersSectionHtml(clusters) {
