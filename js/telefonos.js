@@ -12,8 +12,8 @@ let packageLocksMap = new Map(); // package_number -> lock row
 let selectedPackageNumber = null; // null = vista Top 10 paquetes; número = vista enfocada
 let currentPackagePhones = [];
 let allPackagePhones = [];
-let dncBatches = [];
-let dncAlerts = [];
+let handledInSessionIds = new Set(); // IDs ya trabajados (Atendió / No atendió) en la sesión actual del paquete
+let assignedDncBatches = []; // Lotes DNC asignados al usuario actual
 let selectedDncBatchId = null;
 let dncBatchPhones = [];
 let selectedSubId = 'ALL';
@@ -60,7 +60,6 @@ function getPackageAgeInfo(phones) {
     };
   }
 
-  // Antigüedad del paquete: tomamos el llamado más reciente entre sus números (o el más antiguo si ninguno fue llamado)
   const calledDates = phones
     .map((p) => (p.last_called_at ? new Date(p.last_called_at).getTime() : null))
     .filter((t) => t !== null);
@@ -112,8 +111,8 @@ function getPackageSortKeyMs(phones) {
   const calledDates = phones
     .map((p) => (p.last_called_at ? new Date(p.last_called_at).getTime() : null))
     .filter((t) => t !== null);
-  if (calledDates.length === 0) return 0; // Nunca llamados van primero (más antiguos)
-  return Math.max(...calledDates); // Menor timestamp = paquete más antiguo
+  if (calledDates.length === 0) return 0;
+  return Math.max(...calledDates);
 }
 
 // Asegura que todos los teléfonos activos tengan package_number y package_position de 10 en 10
@@ -135,7 +134,6 @@ async function ensurePackagesAssigned() {
   const unassigned = allActive.filter((p) => !p.package_number);
   if (unassigned.length === 0) return;
 
-  // Buscar último paquete existente
   const existingPkgNums = allActive
     .map((p) => p.package_number)
     .filter((n) => typeof n === 'number' && n > 0);
@@ -170,7 +168,7 @@ async function ensurePackagesAssigned() {
   }
 }
 
-// Repone un hueco en pkgNumber tomando el último número del paquete más alto y compactando
+// Repone un hueco en pkgNumber tomando números desde el último paquete y compactando
 async function refillPackageFromLast(pkgNumber) {
   if (!state.congregation?.id || !pkgNumber) return;
 
@@ -192,7 +190,6 @@ async function refillPackageFromLast(pkgNumber) {
   const lastPkgNum = pkgNums[pkgNums.length - 1];
   const targetRows = activeRows.filter((r) => r.package_number === pkgNumber);
 
-  // Si el paquete actual quedó con menos de 10 y existe un paquete posterior, traemos desde el último
   if (lastPkgNum > pkgNumber && targetRows.length < BATCH_SIZE) {
     const needed = BATCH_SIZE - targetRows.length;
     const lastPkgRows = activeRows.filter((r) => r.package_number === lastPkgNum);
@@ -209,7 +206,6 @@ async function refillPackageFromLast(pkgNumber) {
     }
   }
 
-  // Reindexar posiciones (1..N) en paquetes afectados
   const { data: refreshed } = await supabase
     .from('terr_telephones')
     .select('id, package_number, package_position, created_at')
@@ -293,7 +289,7 @@ async function assignTelephoneToDncBatch(telephoneId) {
   let completedAtIso = batch.completed_at;
   let windowStartIso = batch.review_window_start;
   let windowEndIso = batch.review_window_end;
-  let nextStatus = 'collecting';
+  let nextStatus = batch.assigned_to ? 'assigned_review' : 'collecting';
 
   if (isNowFull && !batch.completed_at) {
     const start10m = new Date(now);
@@ -305,7 +301,7 @@ async function assignTelephoneToDncBatch(telephoneId) {
     completedAtIso = nowIso;
     windowStartIso = start10m.toISOString();
     windowEndIso = end14m.toISOString();
-    nextStatus = 'waiting';
+    nextStatus = batch.assigned_to ? 'assigned_review' : 'waiting';
   }
 
   await supabase
@@ -396,25 +392,22 @@ export async function releasePackageLock(pkgNumber = selectedPackageNumber) {
     .eq('locked_by', userId);
 }
 
-async function loadDncBatchesAndAlerts() {
-  if (!state.congregation?.id) return;
+async function loadAssignedDncBatchesForUser() {
+  const userId = getCurrentUserId();
+  if (!state.congregation?.id || !userId) {
+    assignedDncBatches = [];
+    return;
+  }
 
   const { data: batches } = await supabase
     .from('terr_dnc_review_batches')
     .select('*')
     .eq('congregation_id', state.congregation.id)
-    .order('batch_number', { ascending: false });
+    .eq('assigned_to', userId)
+    .neq('status', 'completed')
+    .order('batch_number', { ascending: true });
 
-  dncBatches = batches || [];
-
-  const nowMs = Date.now();
-  dncAlerts = dncBatches.filter((b) => {
-    if (b.status === 'completed') return false;
-    if ((b.item_count || 0) < BATCH_SIZE || !b.completed_at || !b.review_window_start) {
-      return false;
-    }
-    return nowMs >= new Date(b.review_window_start).getTime();
-  });
+  assignedDncBatches = batches || [];
 }
 
 export async function loadTelephonesBatch() {
@@ -489,14 +482,11 @@ export async function loadTelephonesBatch() {
     });
   }
 
-  // Ordenar por antigüedad (más antiguos primero) y tomar Top 10
   pkgs.sort((a, b) => a.sortKeyMs - b.sortKeyMs || a.packageNumber - b.packageNumber);
   activePackages = pkgs.slice(0, TOP_PACKAGES_LIMIT);
   state.telephones = activePackages;
 
-  if (isAdmin()) {
-    await loadDncBatchesAndAlerts();
-  }
+  await loadAssignedDncBatchesForUser();
 
   if (selectedPackageNumber !== null) {
     const found = activePackages.find((p) => p.packageNumber === selectedPackageNumber);
@@ -509,9 +499,11 @@ function refreshPackageQueue() {
   clearSkipTimer();
   const now = Date.now();
 
-  currentPackagePhones = allPackagePhones.filter(
-    (p) => !p.skipped_until || new Date(p.skipped_until).getTime() <= now
-  );
+  currentPackagePhones = allPackagePhones.filter((p) => {
+    const isSkipped = p.skipped_until && new Date(p.skipped_until).getTime() > now;
+    const alreadyHandled = handledInSessionIds.has(p.id);
+    return !isSkipped && !alreadyHandled;
+  });
 
   const futureSkips = allPackagePhones
     .filter((p) => p.skipped_until && new Date(p.skipped_until).getTime() > now)
@@ -533,7 +525,7 @@ export function renderTelefonosView(container) {
   lastRenderedContainer = container;
 
   if (selectedDncBatchId) {
-    renderDncBatchReviewView(container);
+    renderAssignedDncBatchView(container);
     return;
   }
 
@@ -547,6 +539,8 @@ export function renderTelefonosView(container) {
 
   container.innerHTML = `
     <div class="space-y-4 pb-24">
+      ${assignedDncBatches.length > 0 ? renderAssignedDncBannerHtml() : ''}
+
       <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
         <div class="flex items-center justify-between gap-2">
           <div>
@@ -591,7 +585,6 @@ export function renderTelefonosView(container) {
         </div>
       </div>
 
-      ${adminMode && dncAlerts.length > 0 ? renderDncAlertsBannerHtml() : ''}
       ${adminMode && showImportBox ? renderImportTelephonesHtml() : ''}
 
       ${
@@ -647,8 +640,6 @@ export function renderTelefonosView(container) {
                 .join('')}
             </div>`
       }
-
-      ${adminMode ? renderAdminDncBatchesSectionHtml() : ''}
     </div>
   `;
 
@@ -672,6 +663,13 @@ export function renderTelefonosView(container) {
     };
   }
 
+  document.querySelectorAll('.open-assigned-dnc-btn').forEach((btn) => {
+    btn.onclick = () => {
+      selectedDncBatchId = btn.getAttribute('data-dnc-id');
+      renderAssignedDncBatchView(container);
+    };
+  });
+
   document.querySelectorAll('.open-pkg-btn').forEach((btn) => {
     btn.onclick = async () => {
       const pkgNum = Number(btn.getAttribute('data-pkg'));
@@ -694,341 +692,54 @@ export function renderTelefonosView(container) {
         return;
       }
 
+      handledInSessionIds.clear();
       selectedPackageNumber = pkgNum;
       await loadTelephonesBatch();
       renderTelefonosView(container);
     };
   });
 
-  if (adminMode) {
-    bindAdminDncEvents(container);
-    if (showImportBox) {
-      bindImportTelephonesEvents(container);
-    }
+  if (adminMode && showImportBox) {
+    bindImportTelephonesEvents(container);
   }
 }
 
-function renderSinglePackageView(container) {
-  refreshPackageQueue();
-  const currentPhone = currentPackagePhones[0] || null;
-  const now = Date.now();
-  const skippedCount = allPackagePhones.filter(
-    (p) => p.skipped_until && new Date(p.skipped_until).getTime() > now
-  ).length;
-
-  container.innerHTML = `
-    <div class="space-y-4 pb-24">
-      <button id="btn-back-packages"
-        class="w-full bg-slate-800 hover:bg-slate-700 text-white font-extrabold py-3 px-4 rounded-2xl text-sm flex items-center justify-center gap-2 shadow-sm">
-        <span>←</span>
-        <span>Volver a paquetes (liberar paquete)</span>
-      </button>
-
-      <div class="bg-blue-950 text-white p-4 rounded-2xl shadow-md flex items-center justify-between gap-2">
-        <div>
-          <h2 class="text-lg font-extrabold">Paquete #${selectedPackageNumber}</h2>
-          <p class="text-xs text-blue-200">
-            ${currentPackagePhones.length} pendiente(s) · ${allPackagePhones.length}/${BATCH_SIZE} en paquete${
-              skippedCount > 0 ? ` · ${skippedCount} saltado(s)` : ''
-            }
-          </p>
-        </div>
-        <button id="btn-refresh-pkg"
-          class="bg-blue-800 hover:bg-blue-700 p-2.5 rounded-xl text-xs font-bold">
-          🔄
-        </button>
+function renderAssignedDncBannerHtml() {
+  return `
+    <div class="bg-amber-50 border-2 border-amber-400 p-4 rounded-2xl shadow-sm space-y-2.5">
+      <div class="text-xs font-black text-amber-950 uppercase tracking-wide">
+        📋 Revisión de "No llamar" asignada a vos
       </div>
-
-      ${
-        !currentPhone
-          ? `<div class="bg-emerald-50 border border-emerald-200 p-8 rounded-2xl text-center space-y-2">
-              <div class="text-3xl">✅</div>
-              <h3 class="font-extrabold text-emerald-900 text-base">Paquete #${selectedPackageNumber} al día</h3>
-              <p class="text-xs text-emerald-700">
-                ${
-                  skippedCount > 0
-                    ? `Hay ${skippedCount} número(s) saltado(s) que volverán en 15 minutos.`
-                    : 'No quedan números pendientes en este paquete.'
-                }
-              </p>
-            </div>`
-          : `<div class="bg-white p-5 rounded-3xl shadow-md border border-slate-200 space-y-5">
-              <div class="text-center space-y-2">
-                <div class="flex items-center justify-center gap-2">
-                  <span class="text-xs font-extrabold uppercase tracking-wider text-blue-900">
-                    Próximo número sugerido
-                  </span>
-                  ${
-                    currentPhone.terr_subterritories?.code
-                      ? `<span class="bg-slate-100 text-slate-700 text-[11px] font-bold px-2 py-0.5 rounded">
-                          Terr. ${escapeHtml(currentPhone.terr_subterritories.code)}
-                        </span>`
-                      : ''
-                  }
-                </div>
-                <div class="text-3xl font-black text-slate-900 tracking-wide">
-                  ${escapeHtml(currentPhone.phone_number)}
-                </div>
-                ${
-                  currentPhone.holder_name || currentPhone.address_ref
-                    ? `<div class="text-xs text-slate-600">
-                        ${escapeHtml(currentPhone.holder_name || '')}
-                        ${currentPhone.holder_name && currentPhone.address_ref ? ' · ' : ''}
-                        ${escapeHtml(currentPhone.address_ref || '')}
-                      </div>`
-                    : ''
-                }
-                <div>
-                  <span class="inline-block text-xs font-semibold px-3 py-1 rounded-full ${
-                    !currentPhone.last_called_at
-                      ? 'bg-rose-100 text-rose-800'
-                      : 'bg-slate-100 text-slate-600'
-                  }">
-                    ${formatRelativeDate(currentPhone.last_called_at)}
-                  </span>
-                </div>
+      <p class="text-xs text-amber-900">
+        Tenés ${assignedDncBatches.length} lote(s) asignado(s) para verificar si siguen siendo "No llamar" o se rectifican a activos:
+      </p>
+      <div class="space-y-2 pt-1">
+        ${assignedDncBatches
+          .map(
+            (b) => `
+            <div class="bg-white p-3 rounded-xl border border-amber-200 flex items-center justify-between gap-2">
+              <div class="text-xs">
+                <div class="font-extrabold text-slate-900">Lote DNC #${b.batch_number}</div>
+                <div class="text-[11px] text-slate-600">${b.item_count || 0} número(s) en el lote</div>
               </div>
-
-              <div class="grid grid-cols-2 gap-2.5">
-                <button data-tel-id="${currentPhone.id}" data-tel-action="answered"
-                  class="pkg-action-btn min-h-[54px] bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-2xl text-sm">
-                  ✅ Atendió
-                </button>
-                <button data-tel-id="${currentPhone.id}" data-tel-action="no_answer"
-                  class="pkg-action-btn min-h-[54px] bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold rounded-2xl text-sm">
-                  🔔 No atendió
-                </button>
-              </div>
-
-              <div class="grid grid-cols-3 gap-2">
-                <button data-tel-id="${currentPhone.id}" data-tel-action="skipped"
-                  class="pkg-action-btn min-h-[48px] bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-xl text-xs">
-                  ⏭️ Saltear
-                </button>
-                <button data-tel-id="${currentPhone.id}" data-tel-action="do_not_call"
-                  class="pkg-action-btn min-h-[48px] bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold rounded-xl text-xs border border-rose-200">
-                  🚫 No llamar
-                </button>
-                <button data-tel-id="${currentPhone.id}" data-tel-action="invalid"
-                  class="pkg-action-btn min-h-[48px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs border border-slate-200">
-                  ❓ Inválido
-                </button>
-              </div>
-            </div>`
-      }
-
-      <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-2">
-        <div class="text-xs font-extrabold text-slate-700">Números en el Paquete #${selectedPackageNumber}</div>
-        <div class="divide-y divide-slate-100">
-          ${allPackagePhones
-            .map(
-              (p, i) => `
-            <div class="py-2 flex items-center justify-between text-xs">
-              <div>
-                <span class="font-bold text-slate-400 mr-1.5">#${i + 1}</span>
-                <span class="font-extrabold text-slate-900">${escapeHtml(p.phone_number)}</span>
-                ${p.holder_name ? `<span class="text-slate-500 ml-1">(${escapeHtml(p.holder_name)})</span>` : ''}
-              </div>
-              <span class="text-[11px] text-slate-500">${formatRelativeDate(p.last_called_at)}</span>
+              <button type="button" data-dnc-id="${b.id}"
+                class="open-assigned-dnc-btn bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold px-3.5 py-2 rounded-xl text-xs shrink-0">
+                Revisar lote →
+              </button>
             </div>
           `
-            )
-            .join('')}
-        </div>
-      </div>
-    </div>
-  `;
-
-  document.getElementById('btn-back-packages').onclick = async () => {
-    clearSkipTimer();
-    await releasePackageLock(selectedPackageNumber);
-    selectedPackageNumber = null;
-    await loadTelephonesBatch();
-    renderTelefonosView(container);
-  };
-
-  document.getElementById('btn-refresh-pkg').onclick = async () => {
-    await acquirePackageLock(selectedPackageNumber);
-    await loadTelephonesBatch();
-    renderTelefonosView(container);
-  };
-
-  document.querySelectorAll('.pkg-action-btn').forEach((btn) => {
-    btn.onclick = async () => {
-      const telId = btn.getAttribute('data-tel-id');
-      const action = btn.getAttribute('data-tel-action');
-      await handlePackageTelephoneAction(telId, action, container);
-    };
-  });
-}
-
-async function handlePackageTelephoneAction(telId, action, container) {
-  const pkgNum = selectedPackageNumber;
-  const nowIso = new Date().toISOString();
-  const userId = getCurrentUserId();
-
-  await acquirePackageLock(pkgNum);
-
-  let logDncBatchId = null;
-
-  if (action === 'answered' || action === 'no_answer') {
-    const { error } = await supabase
-      .from('terr_telephones')
-      .update({
-        last_called_at: nowIso,
-        last_called_by: userId,
-        last_result: action,
-        skipped_until: null
-      })
-      .eq('id', telId);
-
-    if (error) {
-      showToast('Error al registrar llamada: ' + error.message, 'error');
-      return;
-    }
-  } else if (action === 'skipped') {
-    const { error } = await supabase
-      .from('terr_telephones')
-      .update({
-        skipped_until: new Date(Date.now() + SKIP_DURATION_MS).toISOString()
-      })
-      .eq('id', telId);
-
-    if (error) {
-      showToast('Error al saltear número: ' + error.message, 'error');
-      return;
-    }
-  } else if (action === 'do_not_call') {
-    logDncBatchId = await assignTelephoneToDncBatch(telId);
-    await refillPackageFromLast(pkgNum);
-  } else if (action === 'invalid') {
-    const { error } = await supabase
-      .from('terr_telephones')
-      .update({
-        status: 'invalid',
-        package_number: null,
-        package_position: null,
-        last_called_at: nowIso,
-        last_called_by: userId,
-        last_result: 'invalid'
-      })
-      .eq('id', telId);
-
-    if (error) {
-      showToast('Error al marcar inválido: ' + error.message, 'error');
-      return;
-    }
-    await refillPackageFromLast(pkgNum);
-  }
-
-  await supabase.from('terr_telephone_logs').insert({
-    congregation_id: state.congregation.id,
-    telephone_id: telId,
-    user_id: userId,
-    action,
-    package_number: pkgNum,
-    dnc_batch_id: logDncBatchId
-  });
-
-  const msgs = {
-    answered: 'Registrado: Atendió',
-    no_answer: 'Registrado: No atendió',
-    skipped: 'Saltado por 15 minutos',
-    do_not_call: 'Movido a paquete de No llamar y repuesto del último paquete',
-    invalid: 'Marcado inválido y repuesto del último paquete'
-  };
-  showToast(msgs[action] || 'Guardado', 'success');
-
-  await loadTelephonesBatch();
-  renderTelefonosView(container);
-}
-
-function renderDncAlertsBannerHtml() {
-  return `
-    <div class="bg-rose-50 border border-rose-300 p-4 rounded-2xl space-y-2">
-      <div class="text-xs font-black text-rose-900 uppercase tracking-wide">
-        🚨 Revisión de "No llamar" pendiente (ventana de 10 a 14 meses)
-      </div>
-      <p class="text-xs text-rose-800">
-        Hay <b>${dncAlerts.length}</b> paquete(s) de 10 números "No llamar" que ya cumplieron 10 meses desde completarse y requieren ratificar o rectificar:
-      </p>
-      <div class="flex flex-wrap gap-2 pt-1">
-        ${dncAlerts
-          .map((b) => {
-            const overdue = Date.now() > new Date(b.review_window_end).getTime();
-            return `
-              <button data-dnc-id="${b.id}"
-                class="open-dnc-batch-btn px-3 py-1.5 rounded-xl text-xs font-extrabold ${
-                  overdue
-                    ? 'bg-rose-700 hover:bg-rose-600 text-white'
-                    : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-                }">
-                Lote DNC #${b.batch_number} ${overdue ? '(+14m vencido)' : '(10–14m)'}
-              </button>
-            `;
-          })
+          )
           .join('')}
       </div>
     </div>
   `;
 }
 
-function renderAdminDncBatchesSectionHtml() {
-  if (!dncBatches || dncBatches.length === 0) return '';
-
-  return `
-    <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-2.5">
-      <h3 class="text-sm font-extrabold text-slate-900">🚫 Paquetes de "No llamar" (de a 10)</h3>
-      <p class="text-[11px] text-slate-500">
-        El conteo de 10 a 14 meses comienza recién cuando el paquete completa los 10 números.
-      </p>
-      <div class="space-y-2">
-        ${dncBatches
-          .map((b) => {
-            const isFull = (b.item_count || 0) >= BATCH_SIZE;
-            const inWindow =
-              isFull &&
-              b.review_window_start &&
-              Date.now() >= new Date(b.review_window_start).getTime() &&
-              b.status !== 'completed';
-
-            return `
-              <div class="p-3 rounded-xl border ${
-                inWindow ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200 bg-slate-50/50'
-              } flex items-center justify-between gap-2">
-                <div class="text-xs">
-                  <div class="font-extrabold text-slate-900">
-                    Lote DNC #${b.batch_number} · ${b.item_count}/${BATCH_SIZE} números
-                  </div>
-                  <div class="text-[11px] text-slate-600">
-                    ${
-                      !isFull
-                        ? 'Recolectando números (aún no inicia conteo de 10–14 meses)'
-                        : b.status === 'completed'
-                        ? 'Revisión completada'
-                        : inWindow
-                        ? 'En ventana de 10 a 14 meses para revisar'
-                        : `Completado ${formatRelativeDate(b.completed_at)} · Inicia revisión a los 10 meses`
-                    }
-                  </div>
-                </div>
-                <button data-dnc-id="${b.id}"
-                  class="open-dnc-batch-btn bg-slate-800 hover:bg-slate-700 text-white font-bold px-3 py-1.5 rounded-xl text-xs shrink-0">
-                  Ver lote
-                </button>
-              </div>
-            `;
-          })
-          .join('')}
-      </div>
-    </div>
-  `;
-}
-
-async function renderDncBatchReviewView(container) {
-  const batch = dncBatches.find((b) => b.id === selectedDncBatchId);
+async function renderAssignedDncBatchView(container) {
+  const batch = assignedDncBatches.find((b) => b.id === selectedDncBatchId);
   if (!batch) {
     selectedDncBatchId = null;
+    await loadTelephonesBatch();
     renderTelefonosView(container);
     return;
   }
@@ -1050,9 +761,9 @@ async function renderDncBatchReviewView(container) {
       </button>
 
       <div class="bg-rose-950 text-white p-4 rounded-2xl shadow-md">
-        <h2 class="text-lg font-extrabold">Lote "No llamar" #${batch.batch_number}</h2>
+        <h2 class="text-lg font-extrabold">Revisión asignada · Lote DNC #${batch.batch_number}</h2>
         <p class="text-xs text-rose-200">
-          ${dncBatchPhones.length} número(s) · Estado del lote: <b>${escapeHtml(batch.status)}</b>
+          ${dncBatchPhones.length} número(s) · Ratificá si sigue siendo "No llamar" o rectificá para volver a activo
         </p>
       </div>
 
@@ -1142,7 +853,6 @@ async function renderDncBatchReviewView(container) {
         dnc_batch_id: batch.id
       });
 
-      // Si ya no quedan números con status = 'do_not_call' en el lote, marcar lote como completado
       const { data: remainingDnc } = await supabase
         .from('terr_telephones')
         .select('id')
@@ -1156,19 +866,271 @@ async function renderDncBatchReviewView(container) {
           .eq('id', batch.id);
       }
 
-      await loadDncBatchesAndAlerts();
-      renderDncBatchReviewView(container);
+      await loadAssignedDncBatchesForUser();
+      renderAssignedDncBatchView(container);
     };
   });
 }
 
-function bindAdminDncEvents(container) {
-  document.querySelectorAll('.open-dnc-batch-btn').forEach((btn) => {
-    btn.onclick = () => {
-      selectedDncBatchId = btn.getAttribute('data-dnc-id');
-      renderDncBatchReviewView(container);
+function renderSinglePackageView(container) {
+  refreshPackageQueue();
+  const currentPhone = currentPackagePhones[0] || null;
+  const now = Date.now();
+  const skippedCount = allPackagePhones.filter(
+    (p) => p.skipped_until && new Date(p.skipped_until).getTime() > now
+  ).length;
+
+  container.innerHTML = `
+    <div class="space-y-4 pb-24">
+      <button id="btn-back-packages"
+        class="w-full bg-slate-800 hover:bg-slate-700 text-white font-extrabold py-3 px-4 rounded-2xl text-sm flex items-center justify-center gap-2 shadow-sm">
+        <span>←</span>
+        <span>Volver a paquetes (liberar paquete)</span>
+      </button>
+
+      <div class="bg-blue-950 text-white p-4 rounded-2xl shadow-md flex items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-extrabold">Paquete #${selectedPackageNumber}</h2>
+          <p class="text-xs text-blue-200">
+            ${currentPackagePhones.length} pendiente(s) · ${allPackagePhones.length}/${BATCH_SIZE} en paquete${
+              skippedCount > 0 ? ` · ${skippedCount} saltado(s)` : ''
+            }
+          </p>
+        </div>
+        <button id="btn-refresh-pkg"
+          class="bg-blue-800 hover:bg-blue-700 p-2.5 rounded-xl text-xs font-bold">
+          🔄
+        </button>
+      </div>
+
+      ${
+        !currentPhone
+          ? `<div class="bg-emerald-50 border border-emerald-200 p-8 rounded-2xl text-center space-y-3">
+              <div class="text-3xl">✅</div>
+              <h3 class="font-extrabold text-emerald-900 text-base">Paquete #${selectedPackageNumber} trabajado</h3>
+              <p class="text-xs text-emerald-700">
+                ${
+                  skippedCount > 0
+                    ? `Hay ${skippedCount} número(s) saltado(s) que volverán en 15 minutos.`
+                    : 'Ya registraste los números pendientes de este paquete.'
+                }
+              </p>
+              ${
+                handledInSessionIds.size > 0
+                  ? `<button id="btn-restart-pkg-cycle"
+                      class="mt-2 bg-emerald-700 hover:bg-emerald-600 text-white font-extrabold px-4 py-2.5 rounded-xl text-xs">
+                      🔁 Volver a recorrer el paquete
+                    </button>`
+                  : ''
+              }
+            </div>`
+          : `<div class="bg-white p-5 rounded-3xl shadow-md border border-slate-200 space-y-5">
+              <div class="text-center space-y-2">
+                <div class="flex items-center justify-center gap-2">
+                  <span class="text-xs font-extrabold uppercase tracking-wider text-blue-900">
+                    Próximo número sugerido
+                  </span>
+                  ${
+                    currentPhone.terr_subterritories?.code
+                      ? `<span class="bg-slate-100 text-slate-700 text-[11px] font-bold px-2 py-0.5 rounded">
+                          Terr. ${escapeHtml(currentPhone.terr_subterritories.code)}
+                        </span>`
+                      : ''
+                  }
+                </div>
+                <div class="text-3xl font-black text-slate-900 tracking-wide">
+                  ${escapeHtml(currentPhone.phone_number)}
+                </div>
+                ${
+                  currentPhone.holder_name || currentPhone.address_ref
+                    ? `<div class="text-xs text-slate-600">
+                        ${escapeHtml(currentPhone.holder_name || '')}
+                        ${currentPhone.holder_name && currentPhone.address_ref ? ' · ' : ''}
+                        ${escapeHtml(currentPhone.address_ref || '')}
+                      </div>`
+                    : ''
+                }
+                <div>
+                  <span class="inline-block text-xs font-semibold px-3 py-1 rounded-full ${
+                    !currentPhone.last_called_at
+                      ? 'bg-rose-100 text-rose-800'
+                      : 'bg-slate-100 text-slate-600'
+                  }">
+                    ${formatRelativeDate(currentPhone.last_called_at)}
+                  </span>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2.5">
+                <button data-tel-id="${currentPhone.id}" data-tel-action="answered"
+                  class="pkg-action-btn min-h-[54px] bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded-2xl text-sm">
+                  ✅ Atendió
+                </button>
+                <button data-tel-id="${currentPhone.id}" data-tel-action="no_answer"
+                  class="pkg-action-btn min-h-[54px] bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold rounded-2xl text-sm">
+                  🔔 No atendió
+                </button>
+              </div>
+
+              <div class="grid grid-cols-3 gap-2">
+                <button data-tel-id="${currentPhone.id}" data-tel-action="skipped"
+                  class="pkg-action-btn min-h-[48px] bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-xl text-xs">
+                  ⏭️ Saltear
+                </button>
+                <button data-tel-id="${currentPhone.id}" data-tel-action="do_not_call"
+                  class="pkg-action-btn min-h-[48px] bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold rounded-xl text-xs border border-rose-200">
+                  🚫 No llamar
+                </button>
+                <button data-tel-id="${currentPhone.id}" data-tel-action="invalid"
+                  class="pkg-action-btn min-h-[48px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs border border-slate-200">
+                  ❓ Inválido
+                </button>
+              </div>
+            </div>`
+      }
+
+      <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-2">
+        <div class="text-xs font-extrabold text-slate-700">Números en el Paquete #${selectedPackageNumber}</div>
+        <div class="divide-y divide-slate-100">
+          ${allPackagePhones
+            .map((p, i) => {
+              const isCurrent = currentPhone && p.id === currentPhone.id;
+              const isDone = handledInSessionIds.has(p.id);
+              return `
+                <div class="py-2 px-2 rounded-lg flex items-center justify-between text-xs ${
+                  isCurrent ? 'bg-blue-50' : isDone ? 'opacity-60' : ''
+                }">
+                  <div>
+                    <span class="font-bold text-slate-400 mr-1.5">#${i + 1}</span>
+                    <span class="font-extrabold text-slate-900">${escapeHtml(p.phone_number)}</span>
+                    ${isDone ? `<span class="ml-1.5 text-[10px] font-bold text-emerald-700">✓ Registrado</span>` : ''}
+                    ${p.holder_name ? `<span class="text-slate-500 ml-1">(${escapeHtml(p.holder_name)})</span>` : ''}
+                  </div>
+                  <span class="text-[11px] text-slate-500">${formatRelativeDate(p.last_called_at)}</span>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-back-packages').onclick = async () => {
+    clearSkipTimer();
+    await releasePackageLock(selectedPackageNumber);
+    selectedPackageNumber = null;
+    handledInSessionIds.clear();
+    await loadTelephonesBatch();
+    renderTelefonosView(container);
+  };
+
+  document.getElementById('btn-refresh-pkg').onclick = async () => {
+    await acquirePackageLock(selectedPackageNumber);
+    await loadTelephonesBatch();
+    renderTelefonosView(container);
+  };
+
+  const restartBtn = document.getElementById('btn-restart-pkg-cycle');
+  if (restartBtn) {
+    restartBtn.onclick = () => {
+      handledInSessionIds.clear();
+      refreshPackageQueue();
+      renderTelefonosView(container);
+    };
+  }
+
+  document.querySelectorAll('.pkg-action-btn').forEach((btn) => {
+    btn.onclick = async () => {
+      const telId = btn.getAttribute('data-tel-id');
+      const action = btn.getAttribute('data-tel-action');
+      await handlePackageTelephoneAction(telId, action, container);
     };
   });
+}
+
+async function handlePackageTelephoneAction(telId, action, container) {
+  const pkgNum = selectedPackageNumber;
+  const nowIso = new Date().toISOString();
+  const userId = getCurrentUserId();
+
+  await acquirePackageLock(pkgNum);
+
+  let logDncBatchId = null;
+
+  if (action === 'answered' || action === 'no_answer') {
+    const { error } = await supabase
+      .from('terr_telephones')
+      .update({
+        last_called_at: nowIso,
+        last_called_by: userId,
+        last_result: action,
+        skipped_until: null
+      })
+      .eq('id', telId);
+
+    if (error) {
+      showToast('Error al registrar llamada: ' + error.message, 'error');
+      return;
+    }
+    handledInSessionIds.add(telId);
+  } else if (action === 'skipped') {
+    const { error } = await supabase
+      .from('terr_telephones')
+      .update({
+        skipped_until: new Date(Date.now() + SKIP_DURATION_MS).toISOString()
+      })
+      .eq('id', telId);
+
+    if (error) {
+      showToast('Error al saltear número: ' + error.message, 'error');
+      return;
+    }
+  } else if (action === 'do_not_call') {
+    logDncBatchId = await assignTelephoneToDncBatch(telId);
+    handledInSessionIds.delete(telId);
+    await refillPackageFromLast(pkgNum);
+  } else if (action === 'invalid') {
+    const { error } = await supabase
+      .from('terr_telephones')
+      .update({
+        status: 'invalid',
+        package_number: null,
+        package_position: null,
+        last_called_at: nowIso,
+        last_called_by: userId,
+        last_result: 'invalid'
+      })
+      .eq('id', telId);
+
+    if (error) {
+      showToast('Error al marcar inválido: ' + error.message, 'error');
+      return;
+    }
+    handledInSessionIds.delete(telId);
+    await refillPackageFromLast(pkgNum);
+  }
+
+  await supabase.from('terr_telephone_logs').insert({
+    congregation_id: state.congregation.id,
+    telephone_id: telId,
+    user_id: userId,
+    action,
+    package_number: pkgNum,
+    dnc_batch_id: logDncBatchId
+  });
+
+  const msgs = {
+    answered: 'Registrado: Atendió · Pasando al siguiente',
+    no_answer: 'Registrado: No atendió · Pasando al siguiente',
+    skipped: 'Saltado por 15 minutos',
+    do_not_call: 'Movido a paquete de No llamar',
+    invalid: 'Marcado inválido y quitado del paquete'
+  };
+  showToast(msgs[action] || 'Guardado', 'success');
+
+  await loadTelephonesBatch();
+  renderTelefonosView(container);
 }
 
 function renderImportTelephonesHtml() {
