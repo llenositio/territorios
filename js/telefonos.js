@@ -49,16 +49,6 @@ function clearSkipTimer() {
   }
 }
 
-function formatDialNumber(raw) {
-  const digits = String(raw || '').replace(/\D/g, '');
-  if (!digits) return '';
-  if (digits.startsWith('549')) return digits;
-  if (digits.startsWith('54')) return '549' + digits.slice(2);
-  if (digits.startsWith('0')) return '549' + digits.slice(1);
-  if (digits.length === 10) return '549' + digits;
-  return digits;
-}
-
 function getPackageAgeInfo(phones) {
   if (!phones || phones.length === 0) {
     return {
@@ -726,8 +716,6 @@ function renderSinglePackageView(container) {
     (p) => p.skipped_until && new Date(p.skipped_until).getTime() > now
   ).length;
 
-  const waNum = currentPhone ? formatDialNumber(currentPhone.phone_number) : '';
-
   container.innerHTML = `
     <div class="space-y-4 pb-24">
       <button id="btn-back-packages"
@@ -798,21 +786,6 @@ function renderSinglePackageView(container) {
                   }">
                     ${formatRelativeDate(currentPhone.last_called_at)}
                   </span>
-                </div>
-
-                <div class="pt-2 flex items-center justify-center gap-2">
-                  <a href="tel:${escapeHtml(currentPhone.phone_number)}"
-                    class="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold px-4 py-2.5 rounded-xl text-xs shadow-xs">
-                    📞 Llamar
-                  </a>
-                  ${
-                    waNum
-                      ? `<a href="https://wa.me/${waNum}" target="_blank" rel="noopener noreferrer"
-                          class="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold px-3.5 py-2.5 rounded-xl text-xs">
-                          WhatsApp
-                        </a>`
-                      : ''
-                  }
                 </div>
               </div>
 
