@@ -1,0 +1,16 @@
+{
+  "name": "Territorios y Salidas",
+  "short_name": "Territorios",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#1e3a8a",
+  "icons": [
+    {
+      "src": "./icono.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
