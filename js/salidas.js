@@ -37,7 +37,6 @@ export async function loadSchedulesAndPoints() {
       .from('terr_schedules')
       .select('*')
       .eq('congregation_id', state.congregation.id)
-      .gte('date', new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10))
       .order('date', { ascending: true })
       .order('time', { ascending: true }),
     supabase
