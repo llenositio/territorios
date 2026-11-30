@@ -380,7 +380,7 @@ async function handleReenableSingleDncPhone(phoneId, batchId) {
       dnc_marked_by: null,
       package_number: null,
       package_position: null,
-      last_result: 'rectified'
+      last_result: null
     })
     .eq('id', phoneId)
     .eq('congregation_id', state.congregation.id);
