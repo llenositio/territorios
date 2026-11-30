@@ -12,6 +12,7 @@ let activeSubFilter = 'alerts'; // 'alerts' | 'clusters' | 'all_restricted' | 'd
 let statusTypeFilter = 'ALL'; // 'ALL' | 'do_not_visit' | 'does_not_exist'
 let searchFilter = '';
 let dncBatchesList = [];
+let dncPhonesByBatchId = new Map();
 let conductorUsersList = [];
 
 function getElapsedDays(isoDate) {
@@ -80,40 +81,48 @@ export async function loadAnnualReviewData() {
     state.reviewItems = [];
     state.reviewAlertsCount = { yellow: 0, red: 0, dnc: 0 };
     dncBatchesList = [];
+    dncPhonesByBatchId = new Map();
     conductorUsersList = [];
     return;
   }
 
-  const [restrictedApts, dnvHousesRes, dncRes, conductoresRes, hermanosRes] = await Promise.all([
-    fetchAllRows(() =>
+  const [restrictedApts, dnvHousesRes, dncRes, dncPhonesRes, conductoresRes, hermanosRes] =
+    await Promise.all([
+      fetchAllRows(() =>
+        supabase
+          .from('terr_apartments')
+          .select('id, building_id, label, status, status_changed_at, last_ratified_at, last_visited_at, notes')
+          .eq('congregation_id', state.congregation.id)
+          .in('status', ['do_not_visit', 'does_not_exist'])
+          .order('id', { ascending: true })
+      ),
       supabase
-        .from('terr_apartments')
-        .select('id, building_id, label, status, status_changed_at, last_ratified_at, last_visited_at, notes')
+        .from('terr_do_not_visit_houses')
+        .select('*')
+        .eq('congregation_id', state.congregation.id),
+      supabase
+        .from('terr_dnc_review_batches')
+        .select('*')
         .eq('congregation_id', state.congregation.id)
-        .in('status', ['do_not_visit', 'does_not_exist'])
-        .order('id', { ascending: true })
-    ),
-    supabase
-      .from('terr_do_not_visit_houses')
-      .select('*')
-      .eq('congregation_id', state.congregation.id),
-    supabase
-      .from('terr_dnc_review_batches')
-      .select('*')
-      .eq('congregation_id', state.congregation.id)
-      .order('batch_number', { ascending: false }),
-    supabase
-      .from('perfiles')
-      .select('id, full_name, email, role, status')
-      .eq('congregacion_id', state.congregation.id)
-      .eq('status', 'approved')
-      .eq('role', 'conductor')
-      .order('full_name', { ascending: true }),
-    supabase
-      .from('hermanos')
-      .select('nombre, celular')
-      .eq('congregacion_id', state.congregation.id)
-  ]);
+        .order('batch_number', { ascending: false }),
+      supabase
+        .from('terr_telephones')
+        .select('id, phone_number, holder_name, dnc_batch_id, status')
+        .eq('congregation_id', state.congregation.id)
+        .not('dnc_batch_id', 'is', null)
+        .order('created_at', { ascending: true }),
+      supabase
+        .from('perfiles')
+        .select('id, full_name, email, role, status')
+        .eq('congregacion_id', state.congregation.id)
+        .eq('status', 'approved')
+        .eq('role', 'conductor')
+        .order('full_name', { ascending: true }),
+      supabase
+        .from('hermanos')
+        .select('nombre, celular')
+        .eq('congregacion_id', state.congregation.id)
+    ]);
 
   const bldgMap = new Map((state.buildings || []).map((b) => [b.id, b]));
   const subMap = new Map((state.subterritories || []).map((s) => [s.id, s]));
@@ -131,7 +140,7 @@ export async function loadAnnualReviewData() {
       uid: `apt_${apt.id}`,
       entityType: 'apartment',
       id: apt.id,
-      status: apt.status, // 'do_not_visit' | 'does_not_exist'
+      status: apt.status,
       subterritoryCode: sub?.code || 'S/A',
       address: bldg
         ? `${bldg.street} ${bldg.street_number} · Dpto. ${apt.label}`
@@ -177,6 +186,14 @@ export async function loadAnnualReviewData() {
     (b) => getDncBatchStateInfo(b).isWindowAlert
   ).length;
 
+  const groupedPhones = new Map();
+  for (const p of dncPhonesRes.data || []) {
+    if (!p.dnc_batch_id) continue;
+    if (!groupedPhones.has(p.dnc_batch_id)) groupedPhones.set(p.dnc_batch_id, []);
+    groupedPhones.get(p.dnc_batch_id).push(p);
+  }
+  dncPhonesByBatchId = groupedPhones;
+
   const hermanosPhoneMap = new Map(
     (hermanosRes.data || []).map((h) => [(h.nombre || '').trim().toLowerCase(), h.celular || ''])
   );
@@ -199,10 +216,6 @@ export async function loadAnnualReviewData() {
   };
 }
 
-/**
- * Agrupa puntos con diámetro máximo estricto de 400 metros:
- * ningún par de elementos dentro del mismo grupo supera los 400 m entre sí.
- */
 function buildDiameter400Clusters(items) {
   const withCoords = items.filter((i) => i.lat != null && i.lng != null);
   const withoutCoords = items.filter((i) => i.lat == null || i.lng == null);
@@ -373,7 +386,6 @@ export function renderRevisionAnualView(container, onDataChanged) {
 
   container.innerHTML = `
     <div class="space-y-4">
-      <!-- Banner de alertas por umbral (10 meses / 12 meses) -->
       <div class="grid grid-cols-2 gap-2.5">
         <div class="bg-amber-50 border border-amber-300 p-3.5 rounded-2xl">
           <div class="text-[11px] font-extrabold uppercase text-amber-900">⚠️ Aviso (10–12 meses)</div>
@@ -387,7 +399,6 @@ export function renderRevisionAnualView(container, onDataChanged) {
         </div>
       </div>
 
-      <!-- Sub-navegación del módulo -->
       <div class="bg-white p-2 rounded-2xl border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-1.5">
         <button data-rev-tab="alerts"
           class="rev-tab-btn py-2 px-2 rounded-xl text-xs font-extrabold transition ${
@@ -586,6 +597,7 @@ function renderDncBatchesAssignmentHtml() {
         .map((b) => {
           const info = getDncBatchStateInfo(b);
           const count = b.item_count || 0;
+          const phonesInBatch = dncPhonesByBatchId.get(b.id) || [];
 
           return `
             <div class="p-4 rounded-2xl shadow-sm border ${info.cardClass} space-y-3">
@@ -605,11 +617,26 @@ function renderDncBatchesAssignmentHtml() {
                     }
                   </div>
                   ${
+                    phonesInBatch.length > 0
+                      ? `<div class="mt-2 flex flex-wrap gap-1.5">
+                          ${phonesInBatch
+                            .map(
+                              (p) => `<span class="text-xs font-extrabold bg-white px-2.5 py-1 rounded-lg border border-slate-200 text-slate-900">
+                                ${escapeHtml(p.phone_number)}${
+                                  p.holder_name ? ` · ${escapeHtml(p.holder_name)}` : ''
+                                }
+                              </span>`
+                            )
+                            .join('')}
+                        </div>`
+                      : ''
+                  }
+                  ${
                     b.assigned_to_name
-                      ? `<div class="text-xs font-extrabold text-blue-900 mt-1">
+                      ? `<div class="text-xs font-extrabold text-blue-900 mt-2">
                           👤 Asignado a: ${escapeHtml(b.assigned_to_name)}
                         </div>`
-                      : `<div class="text-[11px] text-slate-500 mt-1">Sin conductor asignado</div>`
+                      : `<div class="text-[11px] text-slate-500 mt-2">Sin conductor asignado</div>`
                   }
                 </div>
               </div>
