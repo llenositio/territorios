@@ -8,7 +8,10 @@ import {
   escapeHtml
 } from './ui-helpers.js';
 
+const INITIAL_BUILDINGS_LIMIT = 5;
+
 let searchQuery = '';
+let showAllBuildings = false;
 let selectedBuilding = null;
 let allBuildingApartments = [];
 let buildingApartments = [];
@@ -78,6 +81,34 @@ export async function loadBuildings() {
   }
 }
 
+function getOrderedBuildings() {
+  const withDistance = (state.buildings || []).map((b) => {
+    const hasValidCoords =
+      state.userLocation &&
+      b.lat !== null &&
+      b.lat !== undefined &&
+      b.lng !== null &&
+      b.lng !== undefined;
+
+    const distance = hasValidCoords
+      ? getDistanceMeters(state.userLocation.lat, state.userLocation.lng, b.lat, b.lng)
+      : null;
+
+    return { ...b, distance };
+  });
+
+  if (!state.userLocation) {
+    return withDistance;
+  }
+
+  return withDistance.sort((a, b) => {
+    const distA = typeof a.distance === 'number' && !Number.isNaN(a.distance) ? a.distance : Infinity;
+    const distB = typeof b.distance === 'number' && !Number.isNaN(b.distance) ? b.distance : Infinity;
+    if (distA === Infinity && distB === Infinity) return 0;
+    return distA - distB;
+  });
+}
+
 export function renderEdificiosView(container) {
   if (selectedBuilding) {
     renderIntercomBoard(container);
@@ -86,38 +117,46 @@ export function renderEdificiosView(container) {
 
   clearSkipTimer();
 
-  let list = state.buildings.map((b) => ({
-    ...b,
-    distance: state.userLocation
-      ? getDistanceMeters(state.userLocation.lat, state.userLocation.lng, b.lat, b.lng)
-      : null
-  }));
+  const orderedList = getOrderedBuildings();
+  const trimmedQuery = searchQuery.trim();
+  const hasSearch = trimmedQuery.length > 0;
 
-  if (searchQuery.trim()) {
-    const q = searchQuery.toLowerCase().trim();
-    list = list.filter(
+  let filteredList = orderedList;
+  if (hasSearch) {
+    const q = trimmedQuery.toLowerCase();
+    filteredList = orderedList.filter(
       (b) =>
-        b.street.toLowerCase().includes(q) ||
-        String(b.street_number).includes(q) ||
+        (b.street || '').toLowerCase().includes(q) ||
+        String(b.street_number || '').toLowerCase().includes(q) ||
         (b.terr_subterritories?.code || '').toLowerCase().includes(q)
     );
-  } else if (state.userLocation) {
-    list.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
   }
 
-  const nearbyCount = list.filter((b) => b.distance !== null && b.distance <= 300).length;
+  const totalMatchingCount = filteredList.length;
+  const visibleList =
+    hasSearch || showAllBuildings
+      ? filteredList
+      : filteredList.slice(0, INITIAL_BUILDINGS_LIMIT);
 
   container.innerHTML = `
     <div class="space-y-4 pb-24">
       <div class="bg-white p-4 rounded-2xl shadow-sm border border-slate-200 space-y-3">
         <div class="flex gap-2">
-          <button id="btn-gps-radar"
+          <button type="button" id="btn-gps-radar"
             class="flex-1 bg-blue-900 hover:bg-blue-800 active:scale-[0.99] text-white font-bold py-3 px-4 rounded-xl text-sm flex items-center justify-center gap-2 shadow-sm transition">
-            <span>📡</span>
-            <span>${state.userLocation ? `Radar GPS (${nearbyCount} cerca)` : 'Edificios cerca de mí'}</span>
+            <span>🔄</span>
+            <span>Actualizar</span>
           </button>
-          <button id="btn-report-building"
-            class="bg-amber-500 hover:bg-amber-400 active:scale-[0.99] text-slate-950 font-bold py-3 px-3.5 rounded-xl text-sm flex items-center gap-1 shadow-sm transition"
+          ${
+            !hasSearch && totalMatchingCount > INITIAL_BUILDINGS_LIMIT
+              ? `<button type="button" id="btn-toggle-buildings-limit"
+                  class="bg-slate-100 hover:bg-slate-200 active:scale-[0.99] text-slate-800 font-extrabold py-3 px-3.5 rounded-xl text-xs border border-slate-300 transition shrink-0">
+                  ${showAllBuildings ? 'Mostrar 5' : `Mostrar total (${totalMatchingCount})`}
+                </button>`
+              : ''
+          }
+          <button type="button" id="btn-report-building"
+            class="bg-amber-500 hover:bg-amber-400 active:scale-[0.99] text-slate-950 font-bold py-3 px-3.5 rounded-xl text-sm flex items-center gap-1 shadow-sm transition shrink-0"
             title="Reportar edificio nuevo">
             <span>➕🏢</span>
           </button>
@@ -126,21 +165,32 @@ export function renderEdificiosView(container) {
         <input type="search" id="building-search" value="${escapeHtml(searchQuery)}"
           placeholder="Buscar por calle, altura o territorio..."
           class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-blue-800 outline-none" />
+
+        <div class="text-[11px] text-slate-500 flex items-center justify-between">
+          <span>
+            Mostrando <b>${visibleList.length}</b> de <b>${totalMatchingCount}</b> edificios
+          </span>
+          ${
+            state.userLocation
+              ? `<span>Ordenados por cercanía</span>`
+              : `<span>Sin ubicación GPS (orden actual)</span>`
+          }
+        </div>
       </div>
 
       ${
-        list.length === 0
+        visibleList.length === 0
           ? `<div class="bg-white p-8 rounded-2xl text-center text-slate-500 border border-slate-200">
               <p class="font-semibold">No se encontraron edificios</p>
               <p class="text-xs mt-1">Probá otra búsqueda o reportá un edificio nuevo con el botón ➕🏢.</p>
             </div>`
           : `<div class="space-y-2.5">
-              ${list
-                .slice(0, 60)
+              ${visibleList
                 .map((b) => {
-                  const isNear = b.distance !== null && b.distance <= 300;
+                  const hasDist = typeof b.distance === 'number' && !Number.isNaN(b.distance);
+                  const isNear = hasDist && b.distance <= 300;
                   return `
-                    <button data-building-id="${b.id}"
+                    <button type="button" data-building-id="${b.id}"
                       class="open-building-btn w-full text-left bg-white hover:bg-blue-50/40 active:scale-[0.99] p-4 rounded-2xl shadow-sm border ${
                         isNear ? 'border-emerald-300 ring-1 ring-emerald-200' : 'border-slate-200'
                       } flex items-center justify-between transition">
@@ -157,7 +207,7 @@ export function renderEdificiosView(container) {
                               : ''
                           }
                           ${
-                            b.distance !== null && b.distance !== Infinity
+                            hasDist
                               ? `<span class="${
                                   isNear ? 'text-emerald-700 font-bold' : 'text-slate-400'
                                 }">📍 a ${b.distance} m</span>`
@@ -177,15 +227,23 @@ export function renderEdificiosView(container) {
   `;
 
   document.getElementById('btn-gps-radar').onclick = () => {
-    showToast('Buscando ubicación GPS...', 'info');
+    showToast('Actualizando ubicación GPS...', 'info');
     requestOnDemandGps({
       silent: false,
       onSuccess: () => {
-        showToast('Edificios ordenados por cercanía', 'success');
+        showToast('Edificios actualizados por cercanía', 'success');
         renderEdificiosView(container);
       }
     });
   };
+
+  const toggleLimitBtn = document.getElementById('btn-toggle-buildings-limit');
+  if (toggleLimitBtn) {
+    toggleLimitBtn.onclick = () => {
+      showAllBuildings = !showAllBuildings;
+      renderEdificiosView(container);
+    };
+  }
 
   document.getElementById('building-search').oninput = (e) => {
     searchQuery = e.target.value;
