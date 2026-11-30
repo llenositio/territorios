@@ -8,6 +8,25 @@ let prefilledTerritories = '';
 let hermanosList = [];
 let conductoresList = [];
 
+let activePublicChannel = null;
+let activePublicPollTimer = null;
+let activePublicHashListener = null;
+
+function cleanupPublicCarteleraListeners() {
+  if (activePublicPollTimer) {
+    clearInterval(activePublicPollTimer);
+    activePublicPollTimer = null;
+  }
+  if (activePublicChannel) {
+    supabase.removeChannel(activePublicChannel);
+    activePublicChannel = null;
+  }
+  if (activePublicHashListener) {
+    window.removeEventListener('hashchange', activePublicHashListener);
+    activePublicHashListener = null;
+  }
+}
+
 function getDraftProposalTerritories() {
   if (Array.isArray(state.proposedTerritories) && state.proposedTerritories.length > 0) {
     return state.proposedTerritories.map(String);
@@ -284,6 +303,8 @@ function buildScheduleTableHtml(list, { adminMode = false, canWhatsApp = false }
 }
 
 export function renderSalidasView(container) {
+  cleanupPublicCarteleraListeners();
+
   const adminMode = isAdmin();
   const canWhatsApp = adminMode || isMensajeroTerritorios();
   const publicSlug = state.settings?.slug || '';
@@ -637,14 +658,24 @@ function bindScheduleModalEvents(container) {
 }
 
 // Vista Pública sin Login: #/salidas/:slug
-export async function renderPublicCartelera(container, slug) {
-  container.innerHTML = `<div class="p-8 text-center text-slate-500">Cargando cartelera pública...</div>`;
+export async function renderPublicCartelera(container, slug, { _isSilentRefresh = false } = {}) {
+  const targetHash = `#/salidas/${slug}`;
+
+  if (!_isSilentRefresh) {
+    cleanupPublicCarteleraListeners();
+    container.innerHTML = `<div class="p-8 text-center text-slate-500">Cargando cartelera pública...</div>`;
+  }
 
   const { data: settings } = await supabase
     .from('terr_congregation_settings')
     .select('*, congregaciones(nombre)')
     .eq('slug', slug)
     .maybeSingle();
+
+  if (window.location.hash !== targetHash) {
+    cleanupPublicCarteleraListeners();
+    return;
+  }
 
   if (!settings) {
     container.innerHTML = `
@@ -672,6 +703,11 @@ export async function renderPublicCartelera(container, slug) {
   }
 
   const { data: schedules } = await query;
+  if (window.location.hash !== targetHash) {
+    cleanupPublicCarteleraListeners();
+    return;
+  }
+
   const list = schedules || [];
 
   container.innerHTML = `
@@ -697,4 +733,55 @@ export async function renderPublicCartelera(container, slug) {
       </main>
     </div>
   `;
+
+  if (!_isSilentRefresh) {
+    let refreshTimer = null;
+    const scheduleRefresh = () => {
+      if (window.location.hash !== targetHash) {
+        cleanupPublicCarteleraListeners();
+        return;
+      }
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        renderPublicCartelera(container, slug, { _isSilentRefresh: true });
+      }, 150);
+    };
+
+    activePublicChannel = supabase
+      .channel(`public-cartelera-${settings.congregation_id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'terr_schedules',
+          filter: `congregation_id=eq.${settings.congregation_id}`
+        },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'terr_congregation_settings',
+          filter: `congregation_id=eq.${settings.congregation_id}`
+        },
+        scheduleRefresh
+      )
+      .subscribe();
+
+    activePublicPollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && window.location.hash === targetHash) {
+        renderPublicCartelera(container, slug, { _isSilentRefresh: true });
+      }
+    }, 30000);
+
+    activePublicHashListener = () => {
+      if (window.location.hash !== targetHash) {
+        cleanupPublicCarteleraListeners();
+      }
+    };
+    window.addEventListener('hashchange', activePublicHashListener);
+  }
 }
