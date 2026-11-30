@@ -1,12 +1,14 @@
 import { supabase } from './supabase.js';
 import { state, canManageAnnualReviews } from './state.js';
 import { showToast, getDistanceMeters, escapeHtml, fetchAllRows, formatRelativeDate } from './ui-helpers.js';
+import { ensurePackagesAssigned } from './telefonos.js';
 
 const CLUSTER_MAX_DIAMETER_M = 400; // Diámetro máximo de 400 m (radio <= 200 m)
 const DAYS_10_MONTHS = 300;
 const DAYS_12_MONTHS = 365;
 const DAYS_14_MONTHS = 425;
 const DNC_BATCH_SIZE = 10;
+const DNC_REENABLE_ROLES = ['editor_territorios', 'admin_congregacion', 'super_admin'];
 
 let activeSubFilter = 'alerts'; // 'alerts' | 'clusters' | 'all_restricted' | 'dnc_batches'
 let statusTypeFilter = 'ALL'; // 'ALL' | 'do_not_visit' | 'does_not_exist'
@@ -14,6 +16,12 @@ let searchFilter = '';
 let dncBatchesList = [];
 let dncPhonesByBatchId = new Map();
 let conductorUsersList = [];
+
+function canReenableDncPhone() {
+  const role = state.profile?.role;
+  const status = state.profile?.status;
+  return status === 'approved' && DNC_REENABLE_ROLES.includes(role);
+}
 
 function getElapsedDays(isoDate) {
   if (!isoDate) return 999;
@@ -354,6 +362,72 @@ export async function handleRectifyItem(item) {
   return true;
 }
 
+async function handleReenableSingleDncPhone(phoneId, batchId) {
+  if (!canReenableDncPhone()) {
+    showToast('No tenés permisos para habilitar números de este lote.', 'error');
+    return false;
+  }
+
+  const nowIso = new Date().toISOString();
+  const userId = state.profile?.id || null;
+
+  const { error: updatePhoneErr } = await supabase
+    .from('terr_telephones')
+    .update({
+      status: 'active',
+      dnc_batch_id: null,
+      dnc_marked_at: null,
+      dnc_marked_by: null,
+      package_number: null,
+      package_position: null,
+      last_result: 'rectified'
+    })
+    .eq('id', phoneId)
+    .eq('congregation_id', state.congregation.id);
+
+  if (updatePhoneErr) {
+    showToast('Error al habilitar el número: ' + updatePhoneErr.message, 'error');
+    return false;
+  }
+
+  await ensurePackagesAssigned();
+
+  await supabase.from('terr_telephone_logs').insert({
+    congregation_id: state.congregation.id,
+    telephone_id: phoneId,
+    user_id: userId,
+    action: 'rectified',
+    package_number: null,
+    dnc_batch_id: batchId || null
+  });
+
+  if (batchId) {
+    const { data: remainingDnc } = await supabase
+      .from('terr_telephones')
+      .select('id')
+      .eq('congregation_id', state.congregation.id)
+      .eq('dnc_batch_id', batchId)
+      .eq('status', 'do_not_call');
+
+    const remainingCount = remainingDnc ? remainingDnc.length : 0;
+    const batchPatch = {
+      item_count: remainingCount,
+      updated_at: nowIso
+    };
+    if (remainingCount === 0) {
+      batchPatch.status = 'completed';
+    }
+
+    await supabase
+      .from('terr_dnc_review_batches')
+      .update(batchPatch)
+      .eq('id', batchId);
+  }
+
+  showToast('Número habilitado y agregado al paquete activo', 'success');
+  return true;
+}
+
 export function renderRevisionAnualView(container, onDataChanged) {
   if (!canManageAnnualReviews()) {
     container.innerHTML = `
@@ -522,6 +596,33 @@ export function renderRevisionAnualView(container, onDataChanged) {
     };
   });
 
+  document.querySelectorAll('.btn-reenable-dnc-phone').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!canReenableDncPhone()) {
+        showToast('No tenés permisos para habilitar números.', 'error');
+        return;
+      }
+      const phoneId = btn.getAttribute('data-phone-id');
+      const batchId = btn.getAttribute('data-batch-id');
+      const phoneNumber = btn.getAttribute('data-phone-number') || 'este número';
+      if (!phoneId) return;
+
+      if (!confirm(`¿Habilitar nuevamente el teléfono "${phoneNumber}" para llamados activos?`)) {
+        return;
+      }
+
+      btn.disabled = true;
+      const ok = await handleReenableSingleDncPhone(phoneId, batchId);
+      if (ok) {
+        await loadAnnualReviewData();
+        if (onDataChanged) await onDataChanged();
+        renderRevisionAnualView(container, onDataChanged);
+      } else {
+        btn.disabled = false;
+      }
+    };
+  });
+
   document.querySelectorAll('.btn-save-dnc-assign').forEach((btn) => {
     btn.onclick = async () => {
       const batchId = btn.getAttribute('data-dnc-batch-id');
@@ -582,6 +683,8 @@ function renderDncBatchesAssignmentHtml() {
       </div>`;
   }
 
+  const allowReenablePerPhone = canReenableDncPhone();
+
   return `
     <div class="space-y-3">
       <div class="bg-blue-50 border border-blue-200 p-3 rounded-xl text-xs text-blue-950 space-y-1">
@@ -602,7 +705,7 @@ function renderDncBatchesAssignmentHtml() {
           return `
             <div class="p-4 rounded-2xl shadow-sm border ${info.cardClass} space-y-3">
               <div class="flex items-start justify-between gap-2">
-                <div>
+                <div class="w-full">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="text-sm font-black text-slate-900">
                       Lote DNC #${b.batch_number}
@@ -620,13 +723,33 @@ function renderDncBatchesAssignmentHtml() {
                     phonesInBatch.length > 0
                       ? `<div class="mt-2 flex flex-wrap gap-1.5">
                           ${phonesInBatch
-                            .map(
-                              (p) => `<span class="text-xs font-extrabold bg-white px-2.5 py-1 rounded-lg border border-slate-200 text-slate-900">
-                                ${escapeHtml(p.phone_number)}${
-                                  p.holder_name ? ` · ${escapeHtml(p.holder_name)}` : ''
-                                }
-                              </span>`
-                            )
+                            .map((p) => {
+                              const isDnc = p.status === 'do_not_call';
+                              const labelText = `${p.phone_number}${
+                                p.holder_name ? ` · ${p.holder_name}` : ''
+                              }`;
+                              return `
+                                <span class="inline-flex items-center gap-1.5 text-xs font-extrabold ${
+                                  isDnc
+                                    ? 'bg-white text-slate-900 border-slate-200'
+                                    : 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                                } px-2.5 py-1 rounded-lg border">
+                                  <span>${escapeHtml(labelText)}</span>
+                                  ${
+                                    allowReenablePerPhone && isDnc
+                                      ? `<button type="button"
+                                          data-phone-id="${p.id}"
+                                          data-batch-id="${b.id}"
+                                          data-phone-number="${escapeHtml(p.phone_number)}"
+                                          class="btn-reenable-dnc-phone bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-md transition"
+                                          title="Habilitar este número nuevamente">
+                                          ↩ Habilitar
+                                        </button>`
+                                      : ''
+                                  }
+                                </span>
+                              `;
+                            })
                             .join('')}
                         </div>`
                       : ''
